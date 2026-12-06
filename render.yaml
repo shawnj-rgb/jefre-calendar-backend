@@ -1,0 +1,17 @@
+# Infrastructure for the JefreCalendar backend (documentation + Blueprint used once to attach the disk).
+# Secrets (FAMILY_API_TOKEN) are set in the Render dashboard / API, never in this file.
+services:
+  - type: web
+    name: jefre-calendar-backend
+    runtime: node
+    plan: 0.5c-512mb
+    region: oregon
+    repo: https://github.com/shawnj-rgb/jefre-calendar-backend
+    branch: main
+    buildCommand: yarn install
+    startCommand: node server.js
+    autoDeployTrigger: commit
+    disk:
+      name: jefre-data
+      mountPath: /var/data
+      sizeGB: 1
