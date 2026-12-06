@@ -4,7 +4,7 @@ services:
   - type: web
     name: jefre-calendar-backend
     runtime: node
-    plan: starter
+    plan: 0.5c-512mb
     region: oregon
     repo: https://github.com/shawnj-rgb/jefre-calendar-backend
     branch: main
