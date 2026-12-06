@@ -8,12 +8,20 @@
  *  - secret iCal URLs are kept in private.json on the disk and never returned;
  *    the display reads calendars through GET /api/ical/:id
  *  - stale-overwrite guard: POST /api/data must carry baseRev == current rev
+ * Phase 2: two-way Google Calendar sync through a service account (lib/sync.js).
+ *  - Google events are mirrored server-side and merged into GET /api/data / GET /api/events
+ *  - event writes go POST/PATCH/DELETE /api/events through an outbox with retry
+ *  - any calendar whose API access is not working yet falls back to its iCal feed
  */
 const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const compression = require('compression');
+const { createAuth } = require('./lib/gauth');
+const { createGapi } = require('./lib/gapi');
+const { SyncManager, HttpError } = require('./lib/sync');
 
 const ICAL_PREFIX = 'https://calendar.google.com/calendar/ical/';
 const DEFAULT_ORIGINS = ['https://dashing-figolla-20d03a.netlify.app'];
@@ -99,10 +107,19 @@ function createApp(opts = {}) {
     }
     if (!s || !s.data) s = { rev: 0, updatedAt: null, data: DEFAULT_DATA() };
     store = s;
+    stripExt(store.data);
     const p = readJson(PRIVATE_FILE);
     priv = p && p.ical ? p : { ical: {} };
     // legacy data may still carry urls in googleCals: move them to the private store
     if (migrateUrls(store.data)) { persist(); }
+  }
+
+  // Google-sourced events never live in the app blob; they come from the sync mirror
+  function isExt(e) {
+    return !!(e && (e.ext || e.googleCalId || (e.id && String(e.id).startsWith('g_'))));
+  }
+  function stripExt(data) {
+    if (Array.isArray(data.events)) data.events = data.events.filter(e => !isExt(e));
   }
 
   function migrateUrls(data) {
@@ -130,7 +147,11 @@ function createApp(opts = {}) {
     // always refresh today's backup with the latest state (so it reflects the end of the day)
     atomicWrite(bFile, JSON.stringify(store, null, 2));
     atomicWrite(path.join(BACKUP_DIR, `private-${day}.json`), JSON.stringify(priv, null, 2));
-    for (const prefix of ['data-', 'private-']) {
+    try {
+      const g = path.join(dataDir, 'gcal.json');
+      if (fs.existsSync(g)) fs.copyFileSync(g, path.join(BACKUP_DIR, `gcal-${day}.json`));
+    } catch (e) { /* best effort */ }
+    for (const prefix of ['data-', 'private-', 'gcal-']) {
       const files = fs.readdirSync(BACKUP_DIR).filter(f => f.startsWith(prefix) && f.endsWith('.json')).sort();
       while (files.length > KEEP_BACKUPS) fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
     }
@@ -149,18 +170,83 @@ function createApp(opts = {}) {
   load();
   if (store.rev > 0) ensureDailyBackup();
 
+  // ---- google sync manager --------------------------------------------
+  function calDefs() {
+    const out = [];
+    for (const c of (store.data.googleCals || [])) {
+      const url = priv.ical[c.id];
+      if (!url) continue;
+      const m = /\/ical\/([^/]+)\//.exec(url);
+      let calendarId = '';
+      try { calendarId = m ? decodeURIComponent(m[1]) : ''; } catch (e) { calendarId = ''; }
+      const feed = !calendarId.includes('@') || /@import\.calendar\.google\.com$/.test(calendarId);
+      out.push({ entryId: String(c.id), name: c.name || '', calendarId, kind: feed ? 'feed' : 'api' });
+    }
+    return out;
+  }
+
+  const icalCache = new Map(); // id -> { at, text, pending }
+  async function getIcalText(id) {
+    const url = priv.ical[id];
+    if (!url) throw new HttpError(404, 'unknown calendar');
+    if (!fetchImpl) throw new HttpError(500, 'fetch unavailable');
+    const hit = icalCache.get(id);
+    if (hit && hit.text && now().getTime() - hit.at < ICAL_TTL_MS) return { text: hit.text };
+    let p = hit && hit.pending;
+    if (!p) {
+      p = (async () => {
+        const ctl = new AbortController();
+        const t = setTimeout(() => ctl.abort(), 25000);
+        try {
+          const r = await fetchImpl(url, { headers: { 'User-Agent': 'JefreCalendar/2.0' }, signal: ctl.signal, redirect: 'follow' });
+          if (!r.ok) throw new Error('upstream ' + r.status);
+          const text = await r.text();
+          if (!text.includes('BEGIN:VCALENDAR')) throw new Error('not a calendar');
+          icalCache.set(id, { at: now().getTime(), text });
+          return text;
+        } finally {
+          clearTimeout(t);
+          const cur = icalCache.get(id);
+          if (cur && cur.pending) delete cur.pending;
+        }
+      })();
+      icalCache.set(id, { ...(hit || {}), pending: p });
+    }
+    try {
+      return { text: await p };
+    } catch (e) {
+      const stale = icalCache.get(id);
+      if (stale && stale.text) return { text: stale.text, stale: true };
+      console.error('ical fetch failed for', id, e.message);   // never log the URL
+      throw e;
+    }
+  }
+
+  let gapi = opts.gapi || null;
+  if (!gapi && opts.sync !== false) {
+    const auth = createAuth({ keyJson: opts.googleKey !== undefined ? opts.googleKey : process.env.GOOGLE_SA_KEY, fetchImpl });
+    if (auth) gapi = createGapi({ auth, fetchImpl, sleep: opts.sleep });
+  }
+  const sync = new SyncManager({
+    dir: dataDir, gapi, getDefs: calDefs, getMembers: () => store.data.members || [],
+    getIcs: async id => (await getIcalText(id)).text,
+    now: () => now().getTime(), atomicWrite, pollMs: opts.pollMs, flushMs: opts.flushMs,
+    log: m => console.error(m)
+  });
+
   // ---- app ------------------------------------------------------------
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  app.use(compression());
   app.use(cors({
     origin(origin, cb) {
       // no Origin header = not a browser (curl, health checks); the token still applies
       if (!origin || origins.includes(origin)) return cb(null, true);
       return cb(null, false);
     },
-    methods: ['GET', 'POST', 'OPTIONS'],
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
     maxAge: 600
   }));
@@ -188,9 +274,25 @@ function createApp(opts = {}) {
 
   app.use(express.json({ limit: '10mb' }));
 
-  app.get('/api/data', (req, res) => {
+  const stampOf = () => `${sync.version}.${Math.floor(now().getTime() / 300000)}`;
+
+  app.get('/api/data', async (req, res) => {
     res.set('Cache-Control', 'no-store');
-    res.json(publicData());
+    let ext = [];
+    try { ext = await sync.getEvents(); } catch (e) { console.error('events merge failed', e.message); }
+    const d = publicData();
+    d.events = [...d.events, ...ext];
+    d.stamp = stampOf();
+    res.json(d);
+  });
+
+  // Google-sourced events only (the display refreshes just these about once a minute)
+  app.get('/api/events', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const stamp = stampOf();
+    if (req.query.since && String(req.query.since) === stamp) return res.json({ stamp, changed: false });
+    try { res.json({ stamp, changed: true, events: await sync.getEvents() }); }
+    catch (e) { res.status(500).json({ error: 'could not read events' }); }
   });
 
   app.post('/api/data', (req, res) => {
@@ -223,7 +325,7 @@ function createApp(opts = {}) {
 
     const data = {
       members: body.members,
-      events: body.events,
+      events: body.events.filter(e => !isExt(e)),
       googleCals: nextCals,
       rewards: Array.isArray(body.rewards) ? body.rewards : [],
       behavior: body.behavior && typeof body.behavior === 'object' ? body.behavior : {},
@@ -243,56 +345,50 @@ function createApp(opts = {}) {
       console.error('persist failed', e.message);
       return res.status(500).json({ error: 'could not save' });
     }
+    sync.touch();
     res.json({ success: true, rev: store.rev, updatedAt: store.updatedAt });
   });
 
-  // ---- server-side iCal (replaces the Cloudflare worker) ---------------
-  const icalCache = new Map(); // id -> { at, text, pending }
+  // ---- server-side iCal (kept for compatibility; the sync manager uses the same cache) ----
   app.get('/api/ical/:id', async (req, res) => {
     const id = String(req.params.id);
-    const url = priv.ical[id];
-    if (!url) return res.status(404).json({ error: 'unknown calendar' });
-    if (!fetchImpl) return res.status(500).json({ error: 'fetch unavailable' });
-    const hit = icalCache.get(id);
+    if (!priv.ical[id]) return res.status(404).json({ error: 'unknown calendar' });
     try {
-      if (hit && hit.text && now().getTime() - hit.at < ICAL_TTL_MS) {
-        res.set('Content-Type', 'text/calendar; charset=utf-8');
-        return res.send(hit.text);
-      }
-      let p = hit && hit.pending;
-      if (!p) {
-        p = (async () => {
-          const ctl = new AbortController();
-          const t = setTimeout(() => ctl.abort(), 25000);
-          try {
-            const r = await fetchImpl(url, { headers: { 'User-Agent': 'JefreCalendar/2.0' }, signal: ctl.signal, redirect: 'follow' });
-            if (!r.ok) throw new Error('upstream ' + r.status);
-            const text = await r.text();
-            if (!text.includes('BEGIN:VCALENDAR')) throw new Error('not a calendar');
-            icalCache.set(id, { at: now().getTime(), text });
-            return text;
-          } finally {
-            clearTimeout(t);
-            const cur = icalCache.get(id);
-            if (cur && cur.pending) delete cur.pending;
-          }
-        })();
-        icalCache.set(id, { ...(hit || {}), pending: p });
-      }
-      const text = await p;
+      const r = await getIcalText(id);
       res.set('Content-Type', 'text/calendar; charset=utf-8');
-      res.send(text);
+      if (r.stale) res.set('X-Stale', '1');
+      res.send(r.text);
     } catch (e) {
-      const stale = icalCache.get(id);
-      if (stale && stale.text) {
-        res.set('Content-Type', 'text/calendar; charset=utf-8');
-        res.set('X-Stale', '1');
-        return res.send(stale.text);
-      }
-      console.error('ical fetch failed for', id, e.message);   // never log the URL
+      if (e instanceof HttpError && e.status === 500) return res.status(500).json({ error: 'fetch unavailable' });
       res.status(502).json({ error: 'calendar fetch failed' });
     }
   });
+
+  // ---- two-way event writes --------------------------------------------
+  const wrap = fn => async (req, res) => {
+    try { await fn(req, res); }
+    catch (e) {
+      if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
+      console.error('event write error', e && e.message);
+      res.status(500).json({ error: 'server error' });
+    }
+  };
+  app.post('/api/events', wrap(async (req, res) => {
+    const b = req.body || {};
+    if (b.type && b.type !== 'event') throw new HttpError(400, 'only events go to Google Calendar');
+    const r = await sync.create(b);
+    res.status(r.queued ? 202 : 201).json(r);
+  }));
+  app.patch('/api/events/:id', wrap(async (req, res) => {
+    const r = await sync.update(req.params.id, req.body || {});
+    res.status(r.queued ? 202 : 200).json(r);
+  }));
+  app.delete('/api/events/:id', wrap(async (req, res) => {
+    const r = await sync.remove(req.params.id, req.query.scope === 'series' ? 'series' : 'this');
+    res.status(r.queued ? 202 : 200).json(r);
+  }));
+  app.get('/api/sync/status', (req, res) => { res.set('Cache-Control', 'no-store'); res.json(sync.status()); });
+  app.post('/api/sync/now', wrap(async (req, res) => { res.json(await sync.syncNow()); }));
 
   app.use((err, req, res, next) => {
     if (err && err.type === 'entity.parse.failed') return res.status(400).json({ error: 'bad json' });
@@ -303,6 +399,7 @@ function createApp(opts = {}) {
 
   app.locals.dataDir = dataDir;
   app.locals.getStore = () => store;
+  app.locals.sync = sync;
   return app;
 }
 
@@ -311,6 +408,7 @@ module.exports = { createApp, todayET, atomicWrite, DEFAULT_DATA };
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
   const app = createApp();
+  app.locals.sync.start();
   if (!process.env.FAMILY_API_TOKEN) console.warn('WARNING: FAMILY_API_TOKEN not set; all /api routes will answer 503');
   if (!isMountPoint(app.locals.dataDir)) console.warn('WARNING: DATA_DIR is not a mounted disk; data will not survive deploys');
   app.listen(PORT, () => console.log(`Server running on port ${PORT} (data: ${app.locals.dataDir})`));
