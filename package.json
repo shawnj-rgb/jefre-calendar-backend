@@ -1,9 +1,11 @@
 {
   "name": "jefre-calendar-backend",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "main": "server.js",
+  "engines": { "node": ">=18" },
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test"
   },
   "dependencies": {
     "express": "^4.18.2",
