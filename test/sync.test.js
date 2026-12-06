@@ -44,7 +44,7 @@ async function setup({ shared = { [SH]: true, [KR]: false }, icsBy = {} } = {}) 
     const txt = await r.text(); let json; try { json = JSON.parse(txt); } catch (e) {}
     return { status: r.status, json, txt };
   };
-  const r0 = await call('POST', '/api/data', { baseRev: 0, members, events: [{ id: 'c1', title: 'Make bed', type: 'chore', assignee: 'alex' }], googleCals: [{ id: '10', name: 'Shawn', url: url(SH) }, { id: '20', name: 'Kristy', url: url(KR) }, { id: '30', name: 'Shawn', url: url(SOC) }], rewards: [], behavior: {}, completedDates: {} });
+  const r0 = await call('POST', '/api/data', { baseRev: 0, members, events: [{ id: 'c1', title: 'Make bed', type: 'chore', assignee: 'alex' }], googleCals: [{ id: '10', name: 'Shawn', calendarId: SH }, { id: '20', name: 'Kristy', calendarId: KR }, { id: '30', name: 'Shawn', url: url(SOC) }], rewards: [], behavior: {}, completedDates: {} });
   assert.equal(r0.status, 200);
   const sync = () => app.locals.sync;
   return { g, clock, call, sync, dir, close: () => { server.close(); }, app: () => app, fetchImpl, base };
@@ -74,7 +74,7 @@ test('pending calendar uses iCal fallback; shared calendar goes live and replace
   await s.sync().pollOnce(true);
   let st = s.sync().status();
   const byId = Object.fromEntries(st.calendars.map(c => [c.id, c]));
-  assert.equal(byId[10].mode, 'live'); assert.equal(byId[20].mode, 'ical-fallback'); assert.equal(byId[30].mode, 'ical-feed');
+  assert.equal(byId[10].mode, 'live'); assert.equal(byId[20].mode, 'waiting'); assert.equal(byId[30].mode, 'ical-feed');
   assert.match(byId[20].error, /No access yet/);
   s.g.seed(SH, sg('e1', 'Budget review', dt('2026-12-10T14:00:00-05:00'), dt('2026-12-10T15:00:00-05:00'), { location: 'HQ', description: 'Bring numbers' }));
   await s.sync().pollOnce(true);
@@ -82,7 +82,7 @@ test('pending calendar uses iCal fallback; shared calendar goes live and replace
   const sh = ev.filter(e => e.googleCalId === '10'); assert.equal(sh.length, 1);   // Dentist iCal fallback gone: live has only e1
   assert.equal(sh[0].title, 'Budget review'); assert.equal(sh[0].time, '2:00 PM'); assert.equal(sh[0].endTime, '15:00');
   assert.equal(sh[0].location, 'HQ'); assert.equal(sh[0].description, 'Bring numbers'); assert.equal(sh[0].assignee, 'dad'); assert.equal(sh[0].via, 'api');
-  const kr = ev.filter(e => e.googleCalId === '20'); assert.equal(kr.length, 1); assert.equal(kr[0].via, 'ical'); assert.equal(kr[0].assignee, 'alex'); assert.equal(kr[0].readOnly, true);
+  const kr = ev.filter(e => e.googleCalId === '20'); assert.equal(kr.length, 0, 'no secret link any more: nothing until shared');
   const soc = ev.filter(e => e.googleCalId === '30'); assert.equal(soc[0].time, '10:00 AM'); assert.equal(soc[0].readOnly, true);
   s.close();
 });
@@ -92,7 +92,7 @@ test('Kristy shares later: next probe activates her calendar', async () => {
   await s.sync().pollOnce(true);
   s.g.cals[KR].shared = true; s.g.seed(KR, sg('k1', 'Harper recital', { date: '2026-12-13' }, { date: '2026-12-14' }));
   await s.sync().pollOnce(false);                       // before nextProbe: still pending
-  assert.equal(s.sync().status().calendars.find(c => c.id === '20').mode, 'ical-fallback');
+  assert.equal(s.sync().status().calendars.find(c => c.id === '20').mode, 'waiting');
   s.clock.t = new Date(s.clock.t.getTime() + 61000);
   await s.sync().pollOnce(false);
   assert.equal(s.sync().status().calendars.find(c => c.id === '20').mode, 'live');
@@ -326,8 +326,8 @@ test('losing access marks calendar pending, falls back to iCal, and the queue wa
   const s = await setup(); await s.sync().pollOnce(true);
   s.g.cals[SH].shared = false;
   await s.sync().pollOnce(true);
-  assert.equal(s.sync().status().calendars.find(c => c.id === '10').mode, 'ical-fallback');
-  assert.ok((await T(s, '10')).every(e => e.via === 'ical'));
+  assert.equal(s.sync().status().calendars.find(c => c.id === '10').mode, 'waiting');
+  assert.ok((await T(s, '10')).every(e => e.via === 'api'), 'last known copy still shown');
   const r = await s.call('POST', '/api/events', { title: 'Later', date: '2026-12-12', assignee: 'dad' });
   assert.equal(r.status, 202);
   s.g.cals[SH].shared = true; s.clock.t = new Date(s.clock.t.getTime() + 70000);
@@ -341,7 +341,9 @@ test('stale mirror (no successful poll for 15 min) falls back to iCal; GET /api/
   await s.sync().pollOnce(true);
   assert.equal((await T(s, '10'))[0].via, 'api');
   s.clock.t = new Date(s.clock.t.getTime() + 16 * 60000);
-  assert.equal((await T(s, '10'))[0].via, 'ical');
+  const st10 = await T(s, '10');
+  assert.equal(st10.length, 1); assert.equal(st10[0].via, 'api', 'stale: last known Google copy keeps showing');
+  assert.equal(s.sync().status().calendars.find(c => c.id === '10').mode, 'live-stale');
   const d = (await s.call('GET', '/api/data')).json;
   const back = await s.call('POST', '/api/data', { baseRev: d.rev, members, events: d.events, googleCals: d.googleCals, rewards: [], behavior: {}, completedDates: {} });
   assert.equal(back.status, 200);
@@ -373,7 +375,7 @@ test('no Google key configured: everything still works from iCal (display never 
   const s = await setup();
   const app = createApp({ dataDir: s.dir, token: TOKEN, now: () => s.clock.t, fetch: s.fetchImpl, googleKey: '' });
   const ev = await app.locals.sync.getEvents();
-  assert.equal(ev.length, 3); assert.ok(ev.every(e => e.via === 'ical'));
+  assert.equal(ev.length, 1); assert.ok(ev.every(e => e.via === 'ical'), 'feed still works');
   const st = app.locals.sync.status(); assert.equal(st.apiEnabled, false);
   s.close();
 });
