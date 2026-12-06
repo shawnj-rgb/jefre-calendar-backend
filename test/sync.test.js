@@ -228,6 +228,23 @@ test('edit all-day -> timed clears the date fields; clear location', async () =>
   s.close();
 });
 
+test('edit keeps multi-day span; an unchanged form save sends nothing; only changed fields are patched', async () => {
+  const s = await setup(); await s.sync().pollOnce(true);
+  s.g.seed(SH, sg('multi', 'Conference', { date: '2026-12-09' }, { date: '2026-12-12' }));
+  s.g.seed(SH, sg('multit', 'Overnight', dt('2026-12-09T22:00:00-05:00'), dt('2026-12-10T06:00:00-05:00')));
+  await s.sync().pollOnce(true); s.g.calls.length = 0;
+  const same = await s.call('PATCH', '/api/events/g_a_10_multi', { title: 'Conference', date: '2026-12-09', startTime: '', endTime: '', location: '', assignee: 'dad' });
+  assert.equal(same.status, 200); assert.equal(s.g.calls.filter(c => c.method !== 'GET').length, 0, 'no-op save sends nothing');
+  const mv = await s.call('PATCH', '/api/events/g_a_10_multi', { title: 'Conference', date: '2026-12-10', startTime: '', endTime: '', location: '', assignee: 'dad' });
+  assert.equal(mv.status, 200);
+  const e = s.g.cals[SH].events.get('multi'); assert.deepEqual([e.start.date, e.end.date], ['2026-12-10', '2026-12-13']);
+  assert.equal(e.extendedProperties, undefined, 'assignee untouched when unchanged');
+  const t2 = await s.call('PATCH', '/api/events/g_a_10_multit', { title: 'Overnight', date: '2026-12-09', startTime: '21:00', endTime: '06:00' });
+  assert.equal(t2.status, 200);
+  const o = s.g.cals[SH].events.get('multit'); assert.deepEqual([o.start.dateTime, o.end.dateTime], ['2026-12-09T21:00:00', '2026-12-10T06:00:00']);
+  s.close();
+});
+
 test('delete: removes in Google; 404/410 treated as done; series scope deletes master', async () => {
   const s = await setup(); await s.sync().pollOnce(true);
   const id = (await s.call('POST', '/api/events', { title: 'Temp', date: '2026-12-12', assignee: 'dad' })).json.event.id;
