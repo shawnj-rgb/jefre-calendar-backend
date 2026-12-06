@@ -84,7 +84,7 @@ test('POST/GET roundtrip; iCal urls never returned; rev guard', async () => {
   const g = await s.call('GET', '/api/data');
   assert.equal(g.json.rev, 1);
   assert.ok(!g.txt.includes('SECRETSECRET') && !g.txt.includes('calendar.google.com'));
-  assert.deepEqual(g.json.googleCals, [{ id: '10', name: 'Shawn', url: '', hasUrl: true }]);
+  assert.deepEqual(g.json.googleCals, [{ id: '10', name: 'Shawn', url: '', hasUrl: true, calendarId: '', twoWay: false }]);
   assert.equal(g.json.members[0].points, 2);
   // stale overwrite rejected, data unchanged
   const stale = await s.call('POST', '/api/data', { body: blob({ baseRev: 0, members: [{ id: 'x', name: 'X' }] }) });
@@ -171,7 +171,46 @@ test('legacy payload with urls in googleCals is migrated out of the public blob'
   const s = await start({ dataDir: dir });
   const g = await s.call('GET', '/api/data');
   assert.ok(!g.txt.includes('SECRET'));
-  assert.equal((await s.call('GET', '/api/ical/3')).status, 200);
+  // a personal calendar link becomes a two-way calendar id; the secret link is dropped
+  assert.equal((await s.call('GET', '/api/ical/3')).status, 404);
   assert.ok(!fs.readFileSync(path.join(dir, 'data.json'), 'utf8').includes('SECRET'));
+  const pv = JSON.parse(fs.readFileSync(path.join(dir, 'private.json'), 'utf8'));
+  assert.deepEqual(pv.cals, { 3: 'abc@example.com' }); assert.deepEqual(pv.ical, {});
   s.close();
+});
+
+test('v2 migration: personal links -> calendar ids (links deleted everywhere on disk), feed links kept; POST rules', async () => {
+  const dir = mkdir();
+  const FEED = 'https://calendar.google.com/calendar/ical/xyz%40import.calendar.google.com/private-FEEDSECRET/basic.ics';
+  const K = 'https://calendar.google.com/calendar/ical/kris%40gmail.com/private-KSECRET/basic.ics';
+  fs.writeFileSync(path.join(dir, 'data.json'), JSON.stringify({ rev: 7, updatedAt: 'x', data: { members: [{ id: 'a', name: 'A' }], events: [], googleCals: [{ id: '10', name: 'Shawn' }, { id: '20', name: 'Kristy' }, { id: '30', name: 'Soccer' }], rewards: [], behavior: {}, completedDates: {} } }));
+  fs.writeFileSync(path.join(dir, 'private.json'), JSON.stringify({ ical: { 10: SECRET_URL, 20: K, 30: FEED } }));
+  fs.mkdirSync(path.join(dir, 'backups'));
+  fs.writeFileSync(path.join(dir, 'backups', 'private-2026-12-06.json'), JSON.stringify({ ical: { 10: SECRET_URL, 20: K, 30: FEED } }));
+  const s = await start({ dataDir: dir });
+  const pv = JSON.parse(fs.readFileSync(path.join(dir, 'private.json'), 'utf8'));
+  assert.deepEqual(pv.cals, { 10: 'abc@example.com', 20: 'kris@gmail.com' });
+  assert.deepEqual(Object.keys(pv.ical), ['30']); assert.equal(pv.v, 2);
+  for (const f of fs.readdirSync(path.join(dir, 'backups'))) {
+    const txt = fs.readFileSync(path.join(dir, 'backups', f), 'utf8');
+    assert.ok(!txt.includes('SECRETSECRET') && !txt.includes('KSECRET'), f);
+  }
+  const g = await s.call('GET', '/api/data');
+  assert.deepEqual(g.json.googleCals.map(c => [c.id, c.twoWay, c.calendarId, c.hasUrl]), [['10', true, 'abc@example.com', false], ['20', true, 'kris@gmail.com', false], ['30', false, '', true]]);
+  assert.ok(!g.txt.includes('FEEDSECRET'));
+  assert.deepEqual(s.app.locals.sync.status().calendars.map(c => [c.id, c.kind]), [['10', 'api'], ['20', 'api'], ['30', 'feed']]);
+  assert.equal((await s.call('GET', '/api/ical/30')).status, 200);
+  // an old page that posts calendars without ids keeps them; a new calendar can be added by id
+  const p = await s.call('POST', '/api/data', { body: { baseRev: 7, members: [{ id: 'a', name: 'A' }], events: [], googleCals: [{ id: '10', name: 'Shawn', url: '' }, { id: '20', name: 'Kristy' }, { id: '30', name: 'Soccer' }, { id: '40', name: 'Work', calendarId: ' Team@Example.com ' }] } });
+  assert.equal(p.status, 200);
+  const pv2 = JSON.parse(fs.readFileSync(path.join(dir, 'private.json'), 'utf8'));
+  assert.deepEqual(pv2.cals, { 10: 'abc@example.com', 20: 'kris@gmail.com', 40: 'team@example.com' }); assert.ok(pv2.ical['30']);
+  for (const bad of ['not an email', 'x@import.calendar.google.com', 'a@b']) {
+    const r = await s.call('POST', '/api/data', { body: { baseRev: 8, members: [{ id: 'a', name: 'A' }], events: [], googleCals: [{ id: '50', name: 'X', calendarId: bad }] } });
+    assert.equal(r.status, 400, bad);
+  }
+  // restart: no re-migration, nothing lost
+  const s2 = await start({ dataDir: dir });
+  assert.equal(s2.app.locals.sync.status().calendars.length, 4);
+  s.close(); s2.close();
 });

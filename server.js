@@ -69,6 +69,12 @@ function isMountPoint(dir) {
   }
 }
 
+// a calendar that can be synced two-way through the service account (not an imported/holiday feed)
+function isTwoWayId(cid) {
+  return typeof cid === 'string' && /^[^\s@/]+@[^\s@/]+\.[^\s@/]+$/.test(cid) && cid.length <= 254 &&
+    !/@import\.calendar\.google\.com$/.test(cid) && !/#holiday@|@holiday\.calendar\.google\.com$/.test(cid);
+}
+
 function tokenOk(provided, expected) {
   if (!expected || !provided) return false;
   const a = crypto.createHash('sha256').update(String(provided)).digest();
@@ -110,8 +116,20 @@ function createApp(opts = {}) {
     stripExt(store.data);
     const p = readJson(PRIVATE_FILE);
     priv = p && p.ical ? p : { ical: {} };
+    if (!priv.cals) priv.cals = {};
     // legacy data may still carry urls in googleCals: move them to the private store
-    if (migrateUrls(store.data)) { persist(); }
+    let dirty = migrateUrls(store.data);
+    // v2: two-way calendars are addressed by calendar id; their secret iCal links are dropped.
+    // Only read-only feeds (e.g. an imported soccer calendar) keep an iCal link.
+    if (priv.v !== 2) {
+      for (const [id, url] of Object.entries(priv.ical)) {
+        const cid = calIdFromUrl(url);
+        if (isTwoWayId(cid)) { priv.cals[id] = cid; delete priv.ical[id]; }
+      }
+      priv.v = 2;
+      dirty = true;
+    }
+    if (dirty && (store.rev > 0 || Object.keys(priv.ical).length || Object.keys(priv.cals).length)) persist();
   }
 
   // Google-sourced events never live in the app blob; they come from the sync mirror
@@ -120,6 +138,11 @@ function createApp(opts = {}) {
   }
   function stripExt(data) {
     if (Array.isArray(data.events)) data.events = data.events.filter(e => !isExt(e));
+  }
+
+  function calIdFromUrl(url) {
+    const m = /\/ical\/([^/]+)\//.exec(String(url || ''));
+    try { return m ? decodeURIComponent(m[1]) : ''; } catch (e) { return ''; }
   }
 
   function migrateUrls(data) {
@@ -161,7 +184,7 @@ function createApp(opts = {}) {
     const d = store.data;
     return {
       ...d,
-      googleCals: (d.googleCals || []).map(c => ({ id: c.id, name: c.name, url: '', hasUrl: !!priv.ical[c.id] })),
+      googleCals: (d.googleCals || []).map(c => ({ id: c.id, name: c.name, url: '', hasUrl: !!priv.ical[c.id], calendarId: priv.cals[c.id] || '', twoWay: !!priv.cals[c.id] })),
       rev: store.rev,
       updatedAt: store.updatedAt
     };
@@ -174,13 +197,9 @@ function createApp(opts = {}) {
   function calDefs() {
     const out = [];
     for (const c of (store.data.googleCals || [])) {
-      const url = priv.ical[c.id];
-      if (!url) continue;
-      const m = /\/ical\/([^/]+)\//.exec(url);
-      let calendarId = '';
-      try { calendarId = m ? decodeURIComponent(m[1]) : ''; } catch (e) { calendarId = ''; }
-      const feed = !calendarId.includes('@') || /@import\.calendar\.google\.com$/.test(calendarId);
-      out.push({ entryId: String(c.id), name: c.name || '', calendarId, kind: feed ? 'feed' : 'api' });
+      const id = String(c.id);
+      if (priv.cals[id]) out.push({ entryId: id, name: c.name || '', calendarId: priv.cals[id], kind: 'api' });
+      else if (priv.ical[id]) out.push({ entryId: id, name: c.name || '', calendarId: calIdFromUrl(priv.ical[id]), kind: 'feed' });
     }
     return out;
   }
@@ -309,14 +328,21 @@ function createApp(opts = {}) {
 
     // merge calendars: incoming urls go to the private store, entries without a url keep theirs
     const incoming = Array.isArray(body.googleCals) ? body.googleCals : [];
-    const nextPriv = { ical: {} };
+    const nextPriv = { v: 2, ical: {}, cals: {} };
     const nextCals = [];
     for (const c of incoming) {
       if (!c || c.id === undefined || c.id === null) continue;
       const id = String(c.id);
-      if (typeof c.url === 'string' && c.url) {
+      const calId = typeof c.calendarId === 'string' ? c.calendarId.trim().toLowerCase() : '';
+      if (calId) {
+        if (!isTwoWayId(calId)) return res.status(400).json({ error: 'Calendar id must be an email address or a Google calendar id' });
+        nextPriv.cals[id] = calId;
+      } else if (typeof c.url === 'string' && c.url) {
+        // pasted iCal links are read-only feeds
         if (!c.url.startsWith(ICAL_PREFIX)) return res.status(400).json({ error: 'iCal URL must be a Google Calendar iCal address' });
         nextPriv.ical[id] = c.url;
+      } else if (priv.cals[id]) {
+        nextPriv.cals[id] = priv.cals[id];
       } else if (priv.ical[id]) {
         nextPriv.ical[id] = priv.ical[id];
       }

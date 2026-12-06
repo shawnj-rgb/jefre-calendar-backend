@@ -32,7 +32,7 @@ const bk = JSON.parse(fs.readFileSync('/workspace/jefre-calendar/backend-before-
 const blob = { members: bk.members, events: bk.events.filter(e => !(e.googleCalId || e.source || String(e.id).startsWith('g_'))), googleCals: [{ id: '10', name: 'Shawn' }, { id: '20', name: 'Kristy' }, { id: '30', name: 'Shawn' }], rewards: bk.rewards, behavior: bk.behavior, completedDates: bk.completedDates };
 const u = id => `https://calendar.google.com/calendar/ical/${encodeURIComponent(id)}/private-FAKESECRET/basic.ics`;
 fs.writeFileSync(path.join(dir, 'data.json'), JSON.stringify({ rev: 3, updatedAt: new Date().toISOString(), data: blob }));
-fs.writeFileSync(path.join(dir, 'private.json'), JSON.stringify({ ical: { 10: u(SH), 20: u(KR), 30: u(SOC) } }));
+fs.writeFileSync(path.join(dir, 'private.json'), JSON.stringify(process.env.DEV_V1 ? { ical: { 10: u(SH), 20: u(KR), 30: u(SOC) } } : { v: 2, cals: { 10: SH, 20: KR }, ical: { 30: u(SOC) } }));
 const app = createApp({ dataDir: dir, token: 'TESTTOKEN', origins: ['*'], fetch: fetchImpl, googleKey: g.keyJson, sleep: async () => {}, pollMs: 2000, flushMs: 1000 });
 app.locals.sync.start();
 http.createServer(app).listen(PORT, () => console.log('dev backend on', PORT));
@@ -42,6 +42,7 @@ http.createServer(async (req, res) => {
   if (req.url === '/share-kristy') { g.cals[KR].shared = true; g.seed(KR, sg('kg1', 'Harper dentist (Kristy cal)', { date: day(7) }, { date: day(8) })); }
   else if (req.url === '/seed') g.seed(b.cal === 'kr' ? KR : SH, b.ev);
   else if (req.url === '/patch') g.externalPatch(b.cal === 'kr' ? KR : SH, b.id, b.patch);
+  else if (req.url === '/fail') g.failNext(new RegExp(b.match), b.status, b.times || 1, b.reason);
   else if (req.url === '/del') g.externalDelete(b.cal === 'kr' ? KR : SH, b.id);
   else if (req.url === '/events') out = { sh: [...g.cals[SH].events.values()], kr: [...g.cals[KR].events.values()], posts: g.calls.filter(c => c.method !== 'GET').map(c => ({ m: c.method, path: c.path, q: c.q, body: c.body })) };
   res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(out));
